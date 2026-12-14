@@ -1,0 +1,59 @@
+name: Publish DisiplinKu Customer release metadata
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish-customer-metadata:
+    if: startsWith(github.event.release.tag_name, 'customer-v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Customer release metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/customer-release"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --pattern customer-release.json \
+            --dir "$RUNNER_TEMP/customer-release"
+
+      - name: Validate metadata
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          FILE="$RUNNER_TEMP/customer-release/customer-release.json"
+          test -s "$FILE"
+          jq -e \
+            --arg tag "${RELEASE_TAG#customer-v}" \
+            '.platform == "android"
+             and .version_name == $tag
+             and (.version_code | type == "number")
+             and (.sha256 | test("^[a-fA-F0-9]{64}$"))
+             and (.download_path | startswith("https://"))' \
+            "$FILE" >/dev/null
+
+      - name: Upsert Customer release in Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.CUSTOMER_SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.CUSTOMER_SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_URL"
+          test -n "$SUPABASE_SECRET_KEY"
+
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            "${SUPABASE_URL%/}/rest/v1/customer_app_releases?on_conflict=version_code" \
+            --header "apikey: $SUPABASE_SECRET_KEY" \
+            --header "Content-Type: application/json" \
+            --header "Prefer: resolution=merge-duplicates,return=minimal" \
+            --data-binary @"$RUNNER_TEMP/customer-release/customer-release.json"
+
+          echo "Customer release metadata berhasil dikirim ke Supabase."
