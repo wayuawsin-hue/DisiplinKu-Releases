@@ -9,15 +9,17 @@ permissions:
 
 jobs:
   publish-customer-metadata:
-    if: startsWith(github.event.release.tag_name, 'customer-v')
+    if: startsWith(github.event.release.tag_name, 'customer-v') || startsWith(github.event.release.tag_name, 'customer-windows-v')
     runs-on: ubuntu-latest
+
     steps:
-      - name: Download Customer release metadata
+      - name: Download release metadata
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/customer-release"
           gh release download "$RELEASE_TAG" \
             --repo "$GH_REPO" \
@@ -28,18 +30,50 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
           FILE="$RUNNER_TEMP/customer-release/customer-release.json"
           test -s "$FILE"
-          jq -e \
-            --arg tag "${RELEASE_TAG#customer-v}" \
-            '.platform == "android"
-             and .version_name == $tag
-             and (.version_code | type == "number")
-             and (.sha256 | test("^[a-fA-F0-9]{64}$"))
-             and (.download_path | startswith("https://"))' \
-            "$FILE" >/dev/null
 
-      - name: Upsert Customer release in Supabase
+          if [[ "$RELEASE_TAG" == customer-windows-v* ]]; then
+            PLATFORM="windows"
+            EXPECTED_VERSION="${RELEASE_TAG#customer-windows-v}"
+          elif [[ "$RELEASE_TAG" == customer-v* ]]; then
+            PLATFORM="android"
+            EXPECTED_VERSION="${RELEASE_TAG#customer-v}"
+          else
+            echo "Tag release tidak dikenal."
+            exit 1
+          fi
+
+          jq -e \
+            --arg platform "$PLATFORM" \
+            --arg version "$EXPECTED_VERSION" \
+            '
+              .platform == $platform
+              and .version_name == $version
+              and (.version_name | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              and (.sha256 | type == "string" and test("^[a-fA-F0-9]{64}$"))
+              and (.download_path | type == "string" and startswith("https://"))
+              and (.mandatory | type == "boolean")
+              and (.published == true)
+              and (
+                .minimum_supported_version == null
+                or (
+                  (.minimum_supported_version | type == "string")
+                  and (.minimum_supported_version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                )
+              )
+              and (
+                ($platform == "android"
+                  and (.version_code | type == "number" and . > 0))
+                or
+                ($platform == "windows" and .version_code == null)
+              )
+            ' "$FILE" >/dev/null
+
+          echo "Metadata $PLATFORM versi $EXPECTED_VERSION valid."
+
+      - name: Upsert release metadata in Supabase
         env:
           SUPABASE_URL: ${{ secrets.CUSTOMER_SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.CUSTOMER_SUPABASE_SERVICE_ROLE_KEY }}
@@ -50,10 +84,11 @@ jobs:
 
           curl --fail-with-body --silent --show-error \
             --request POST \
-            "${SUPABASE_URL%/}/rest/v1/customer_app_releases?on_conflict=version_code" \
+            "${SUPABASE_URL%/}/rest/v1/customer_app_releases?on_conflict=platform,version_code" \
             --header "apikey: $SUPABASE_SECRET_KEY" \
+            --header "Authorization: Bearer $SUPABASE_SECRET_KEY" \
             --header "Content-Type: application/json" \
             --header "Prefer: resolution=merge-duplicates,return=minimal" \
             --data-binary @"$RUNNER_TEMP/customer-release/customer-release.json"
 
-          echo "Customer release metadata berhasil dikirim ke Supabase."
+          echo "Metadata Customer berhasil dikirim ke Supabase."
